@@ -97,6 +97,7 @@ namespace SolvedStreak
         CancellationTokenSource active;
         DateTime next, lastTick;
         DateTime? lastReminderCheck;
+        string nextExecutable;
         int backgroundOpacity;
         bool surfaceReady, paintQueued;
 
@@ -154,8 +155,9 @@ namespace SolvedStreak
             {
                 try
                 {
-                    RegisterStartup(prefs, config, Environment.GetFolderPath(Environment.SpecialFolder.Startup),
-                        Application.ExecutablePath);
+                    if (!Updates.IsCached(Path.Combine(folder, "versions"), Application.ExecutablePath))
+                        RegisterStartup(prefs, config, Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+                            Application.ExecutablePath);
                 }
                 catch (Exception)
                 {
@@ -413,17 +415,108 @@ namespace SolvedStreak
             tray.Visible = false; tray.Dispose();
             base.OnFormClosing(e);
         }
-        [STAThread]
-        static void Main()
+        async void CheckForUpdate(string versions)
         {
-            bool first;
-            using (var single = new Mutex(true, "Local\\SolvedAcStreakDesktop_1", out first))
+            try
             {
-                if (!first) { MessageBox.Show("이미 실행 중입니다. 작업 표시줄 알림 영역에서 옵션을 열 수 있습니다.", "solved.ac 스트릭"); return; }
-                Desktop.SetProcessDPIAware();
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new Widget(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SolvedAcStreakDesktop")));
+                string exe = await Task.Run(() => Updates.DownloadNewer(versions));
+                if (exe == null || closing) return;
+                // Let an open settings dialog finish saving before restarting.
+                while (!closing && Application.OpenForms.Cast<Form>().Any(f => f.Modal)) await Task.Delay(300);
+                if (closing) return;
+                nextExecutable = exe;
+                Close();
+            }
+            catch (Exception ex) { Trace.WriteLine("업데이트 확인 실패: " + ex.Message); }
+        }
+
+        static bool Acquire(Mutex single, int milliseconds)
+        {
+            try { return single.WaitOne(milliseconds); }
+            catch (AbandonedMutexException) { return true; }
+        }
+
+        static string RunWidget(string folder, string versions, bool check, EventWaitHandle ready)
+        {
+            using (var widget = new Widget(folder))
+            {
+                widget.Shown += (s,e) => {
+                    try { Updates.Activate(versions, Application.ExecutablePath); }
+                    catch (Exception ex)
+                    {
+                        Trace.WriteLine(ex.Message);
+                        if (ready != null) { widget.BeginInvoke(new Action(widget.Close)); return; }
+                    }
+                    if (ready != null) ready.Set();
+                    if (check) widget.CheckForUpdate(versions);
+                };
+                Application.Run(widget);
+                return widget.nextExecutable;
+            }
+        }
+
+        [STAThread]
+        static void Main(string[] args)
+        {
+            Desktop.SetProcessDPIAware();
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SolvedAcStreakDesktop");
+            string versions = Path.Combine(folder, "versions");
+            Guid ticket;
+            bool handoff = args.Length == 2 && (args[0] == "--updated" || args[0] == "--installed")
+                && Guid.TryParseExact(args[1], "N", out ticket);
+            using (var single = new Mutex(false, "Local\\SolvedAcStreakDesktop_1"))
+            using (var ready = handoff ? new EventWaitHandle(false, EventResetMode.ManualReset, "Local\\SolvedStreakReady-" + args[1]) : null)
+            {
+                if (!Acquire(single, handoff ? 15000 : 0))
+                {
+                    if (!handoff) MessageBox.Show("이미 실행 중입니다. 작업 표시줄 알림 영역에서 옵션을 열 수 있습니다.", "solved.ac 스트릭");
+                    return;
+                }
+                string next = null;
+                string mode = "--installed";
+                try
+                {
+                    if (!handoff && !Updates.IsCached(versions, Application.ExecutablePath))
+                    {
+                        try
+                        {
+                            next = Updates.Installed(versions);
+                            if (next != null)
+                            {
+                                var path = Path.Combine(folder, "widget.json");
+                                RegisterStartup(Preferences.Load(path), path, Environment.GetFolderPath(Environment.SpecialFolder.Startup), Application.ExecutablePath);
+                            }
+                        }
+                        catch (Exception ex) { Trace.WriteLine(ex.Message); }
+                    }
+                    if (next == null)
+                    {
+                        next = RunWidget(folder, versions, !handoff || args[0] != "--updated", ready);
+                        mode = "--updated";
+                    }
+                }
+                finally { single.ReleaseMutex(); }
+                if (next == null) return;
+                string id = Guid.NewGuid().ToString("N");
+                try
+                {
+                    using (var started = new EventWaitHandle(false, EventResetMode.ManualReset, "Local\\SolvedStreakReady-" + id))
+                    using (var child = Updates.Launch(next, mode + " " + id))
+                    {
+                        var timer = Stopwatch.StartNew();
+                        while (!child.HasExited && timer.ElapsedMilliseconds < 20000)
+                            if (started.WaitOne(150)) return;
+                    }
+                }
+                catch (Exception ex) { Trace.WriteLine(ex.Message); }
+                // If the candidate could not open a widget, resume this known-working copy.
+                if (Acquire(single, 0))
+                {
+                    try { RunWidget(folder, versions, false, null); }
+                    finally { single.ReleaseMutex(); }
+                }
             }
         }
     }
