@@ -14,9 +14,27 @@ namespace SolvedStreak
         [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
         [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
         [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int index, int value);
+        [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr window, uint colorKey, byte alpha, uint flags);
         [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref Point pt);
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
         [DllImport("user32.dll")] internal static extern bool SetProcessDPIAware();
+        internal static bool SetOpacity(Form form, int percent)
+        {
+            const int extendedStyle = -20, layered = 0x80000;
+            var window = form.Handle;
+            int style = GetWindowLong(window, extendedStyle);
+            if (percent == 100)
+            {
+                if ((style & layered) != 0)
+                {
+                    SetWindowLong(window, extendedStyle, style & ~layered);
+                    form.Invalidate(true);
+                }
+                return (GetWindowLong(window, extendedStyle) & layered) == 0;
+            }
+            if ((style & layered) == 0) SetWindowLong(window, extendedStyle, style | layered);
+            return SetLayeredWindowAttributes(window, 0, (byte)((percent * 255 + 50) / 100), 2);
+        }
         internal static IntPtr Attach(Form form)
         {
             IntPtr host = IntPtr.Zero;

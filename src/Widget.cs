@@ -18,7 +18,10 @@ namespace SolvedStreak
         public int? Left { get; set; }
         public int? Top { get; set; }
         public string StartupExecutable { get; set; }
-        public Preferences() { Handle = "11one"; }
+        public Reminders Reminders { get; set; }
+        public const int MinimumOpacity = 30;
+        public int OpacityPercent { get; set; }
+        public Preferences() { Handle = "11one"; Reminders = new Reminders(); OpacityPercent = 100; }
         public static bool Valid(string s)
         {
             return !String.IsNullOrWhiteSpace(s) && s.Length <= 64 &&
@@ -29,7 +32,13 @@ namespace SolvedStreak
         {
             try {
                 var value = new JavaScriptSerializer().Deserialize<Preferences>(File.ReadAllText(path));
-                if (value != null && Valid(value.Handle)) return value;
+                if (value != null && Valid(value.Handle))
+                {
+                    if (value.Reminders == null) value.Reminders = new Reminders();
+                    value.Reminders.Normalize();
+                    value.OpacityPercent = Math.Max(MinimumOpacity, Math.Min(100, value.OpacityPercent));
+                    return value;
+                }
             } catch (Exception) { }
             return new Preferences();
         }
@@ -84,6 +93,7 @@ namespace SolvedStreak
         bool dragging, closing;
         CancellationTokenSource active;
         DateTime next, lastTick;
+        DateTime? lastReminderCheck;
 
         public Widget(string folder)
         {
@@ -104,6 +114,8 @@ namespace SolvedStreak
             var options = ButtonAt("옵션", 289, 9, 58, 29);
             var optionsMenu = new ContextMenuStrip();
             optionsMenu.Items.Add("닉네임 선택", null, (s,e) => SelectNickname());
+            optionsMenu.Items.Add("알림 설정", null, (s,e) => EditReminders());
+            optionsMenu.Items.Add("불투명도 조절", null, (s,e) => EditOpacity());
             optionsMenu.Items.Add("종료", null, (s,e) => Close());
             options.Click += (s,e) => optionsMenu.Show(options, new Point(0, options.Height));
             options.Disposed += (s,e) => optionsMenu.Dispose();
@@ -119,6 +131,8 @@ namespace SolvedStreak
                 AllowDrag(item);
             var menu = new ContextMenuStrip();
             menu.Items.Add("닉네임 선택", null, (s,e) => SelectNickname());
+            menu.Items.Add("알림 설정", null, (s,e) => EditReminders());
+            menu.Items.Add("불투명도 조절", null, (s,e) => EditOpacity());
             menu.Items.Add("프로필 열기", null, (s,e) => OpenProfile());
             menu.Items.Add("종료", null, (s,e) => Close());
             ContextMenuStrip = menu;
@@ -137,6 +151,7 @@ namespace SolvedStreak
                     tray.ShowBalloonTip(5000, Text, "시작 프로그램 등록을 완료하지 못했습니다. 다음 실행 때 다시 시도합니다.", ToolTipIcon.Warning);
                 }
                 desktop = Desktop.Attach(this);
+                Desktop.SetOpacity(this, prefs.OpacityPercent);
                 var area = Screen.PrimaryScreen.WorkingArea;
                 var p = new Point(area.Right - Width - 24, area.Top + 24);
                 if (prefs.Left.HasValue && prefs.Top.HasValue)
@@ -154,7 +169,9 @@ namespace SolvedStreak
                 bool boundary = now.AddHours(9).Date != lastTick.AddHours(9).Date ||
                     now.AddHours(3).Date != lastTick.AddHours(3).Date;
                 lastTick = now;
-                if (boundary || (active == null && now >= next)) await Reload();
+                DateTime? slot = prefs.Reminders.DueSlotUtc(now, prefs.Handle);
+                bool reminderDue = slot.HasValue && slot != lastReminderCheck;
+                if (boundary || (active == null && (now >= next || reminderDue))) await Reload();
             };
         }
 
@@ -250,6 +267,39 @@ namespace SolvedStreak
             }
         }
         async void RequestRefresh() { await Reload(); }
+        void EditReminders()
+        {
+            if (!prefs.Reminders.Edit()) return;
+            lastReminderCheck = null;
+            Save();
+        }
+        void EditOpacity()
+        {
+            using (var dialog = new Form { Text = "불투명도 조절", ClientSize = new Size(312, 145),
+                StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false, MinimizeBox = false, TopMost = true, Font = new Font("Malgun Gothic", 10),
+                AutoScaleMode = AutoScaleMode.Dpi })
+            {
+                var value = new Label { Text = "위젯 불투명도 " + prefs.OpacityPercent + "%", AutoSize = true, Location = new Point(18, 15) };
+                var slider = new TrackBar { Minimum = Preferences.MinimumOpacity, Maximum = 100, Value = prefs.OpacityPercent,
+                    TickFrequency = 10, Location = new Point(15, 42), Width = 280, AccessibleName = "위젯 불투명도" };
+                var save = new Button { Text = "저장", Location = new Point(213, 98), Size = new Size(80, 31), DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "취소", Location = new Point(124, 98), Size = new Size(80, 31), DialogResult = DialogResult.Cancel };
+                slider.ValueChanged += (s,e) => {
+                    save.Enabled = Desktop.SetOpacity(this, slider.Value);
+                    value.Text = save.Enabled ? "위젯 불투명도 " + slider.Value + "%" : "불투명도를 적용할 수 없습니다.";
+                };
+                dialog.Controls.AddRange(new Control[] { value, slider, save, cancel });
+                dialog.AcceptButton = save;
+                dialog.CancelButton = cancel;
+                if (dialog.ShowDialog() == DialogResult.OK)
+                {
+                    prefs.OpacityPercent = slider.Value;
+                    Save();
+                }
+                else Desktop.SetOpacity(this, prefs.OpacityPercent);
+            }
+        }
         void Render(State state, string text, string sub)
         {
             var accent = state == State.Done ? Mint : state == State.Pending ? Color.FromArgb(252,200,114) :
@@ -262,6 +312,9 @@ namespace SolvedStreak
         async Task Reload()
         {
             if (closing) return;
+            DateTime queryUtc = DateTime.UtcNow;
+            string handle = prefs.Handle;
+            lastReminderCheck = prefs.Reminders.DueSlotUtc(queryUtc, handle);
             var previous = active;
             var request = new CancellationTokenSource();
             active = request;
@@ -272,7 +325,7 @@ namespace SolvedStreak
             Render(State.Loading, "확인 중", "공개 프로필에서 활동 기록을 읽고 있습니다.");
             try
             {
-                var a = await reader.Fetch(prefs.Handle, request.Token);
+                var a = await reader.Fetch(handle, request.Token);
                 if (active != request || closing) return;
                 if (a.countedToday.Value)
                     Render(State.Done, "오늘 스트릭 완료", "현재 " + a.currentStreak + "일 연속 문제해결");
@@ -280,6 +333,11 @@ namespace SolvedStreak
                     Render(State.Vacation, "스트릭 휴가 중", "오늘 풀이 기록 없음 · 현재 " + a.currentStreak + "일 연속");
                 else
                     Render(State.Pending, "오늘 아직 미완료", "현재 " + a.currentStreak + "일 연속 · 오늘 반영된 풀이 없음");
+                var reminder = prefs.Reminders.Observe(handle, indicator.State, queryUtc, DateTime.UtcNow);
+                if (reminder != ReminderResult.None) Save();
+                if (reminder == ReminderResult.Notify)
+                    tray.ShowBalloonTip(8000, "solved.ac 스트릭 미완료",
+                        "@" + handle + " · 오늘 풀이 기록이 없습니다. 오전 6시 전에 스트릭을 이어가세요.", ToolTipIcon.Info);
             }
             catch (Exception ex)
             {
