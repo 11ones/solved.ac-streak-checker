@@ -23,16 +23,12 @@ namespace SolvedStreak
             const int extendedStyle = -20, layered = 0x80000;
             var window = form.Handle;
             int style = GetWindowLong(window, extendedStyle);
-            if (percent == 100)
+            if ((style & layered) == 0)
             {
-                if ((style & layered) != 0)
-                {
-                    SetWindowLong(window, extendedStyle, style & ~layered);
-                    form.Invalidate(true);
-                }
-                return (GetWindowLong(window, extendedStyle) & layered) == 0;
+                SetWindowLong(window, extendedStyle, style | layered);
+                form.Invalidate(true);
             }
-            if ((style & layered) == 0) SetWindowLong(window, extendedStyle, style | layered);
+            // Keep the same rendered surface at every setting, including full opacity.
             return SetLayeredWindowAttributes(window, 0, (byte)((percent * 255 + 50) / 100), 2);
         }
         internal static IntPtr Attach(Form form)
