@@ -29,18 +29,8 @@ namespace SolvedStreak
             {
                 for (int x = 0; x < side; x++)
                 {
-                    int speck = random.Next(-10, 11) + random.Next(-5, 6);
-                    tile.SetPixel(x, y, Color.FromArgb(235 + speck, 230 + speck, 218 + speck));
-                }
-            }
-            using (var grain = Graphics.FromImage(tile))
-            using (var fiber = new Pen(Color.FromArgb(32, 136, 125, 99), .7f))
-            {
-                grain.SmoothingMode = SmoothingMode.AntiAlias;
-                for (int i = 0; i < 280; i++)
-                {
-                    int x = random.Next(side), y = random.Next(side);
-                    grain.DrawLine(fiber, x, y, x + random.Next(2, 7), y + random.Next(-2, 3));
+                    int speck = random.Next(-5, 6) + random.Next(-3, 4);
+                    tile.SetPixel(x, y, Color.FromArgb(239 + speck, 239 + speck, 236 + speck));
                 }
             }
             return tile;
@@ -50,13 +40,15 @@ namespace SolvedStreak
         {
             using (var attributes = new ImageAttributes())
             {
-                attributes.SetColorMatrix(new ColorMatrix { Matrix33 = percent / 100f });
+                attributes.SetColorMatrix(new ColorMatrix { Matrix33 = .12f + .46f * percent / 100f });
                 attributes.SetWrapMode(WrapMode.TileFlipXY);
                 for (int y = 0; y < bounds.Height; y += Grain.Height)
                     for (int x = 0; x < bounds.Width; x += Grain.Width)
                         g.DrawImage(Grain, new Rectangle(x, y, Grain.Width, Grain.Height),
                             0, 0, Grain.Width, Grain.Height, GraphicsUnit.Pixel, attributes);
             }
+            using (var rim = new Pen(Color.FromArgb(32 + percent / 2, 255, 255, 254)))
+                g.DrawRectangle(rim, 0, 0, bounds.Width - 1, bounds.Height - 1);
         }
 
         static void PaintLabel(Graphics g, Label label)
@@ -81,7 +73,7 @@ namespace SolvedStreak
             g.Restore(saved);
         }
 
-        internal static bool Present(Form form, int percent)
+        internal static bool Present(Form form, int percent, WallpaperBackdrop wallpaper)
         {
             Size size = form.ClientSize;
             if (size.Width < 3 || size.Height < 3) return false;
@@ -90,6 +82,7 @@ namespace SolvedStreak
                 using (var target = form.CreateGraphics()) frame.SetResolution(target.DpiX, target.DpiY);
                 using (var g = Graphics.FromImage(frame))
                 {
+                    wallpaper.Paint(g, new Rectangle(form.PointToScreen(Point.Empty), size), percent / 100f);
                     PaintPaper(g, form.ClientRectangle, percent);
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     foreach (Control control in form.Controls)

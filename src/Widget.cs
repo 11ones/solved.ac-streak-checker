@@ -99,6 +99,8 @@ namespace SolvedStreak
         DateTime? lastReminderCheck;
         string nextExecutable;
         int backgroundOpacity;
+        readonly WallpaperBackdrop wallpaper = new WallpaperBackdrop();
+        DateTime nextWallpaperCheck;
         bool surfaceReady, paintQueued;
 
         protected override CreateParams CreateParams
@@ -169,6 +171,8 @@ namespace SolvedStreak
                 if (prefs.Left.HasValue && prefs.Top.HasValue)
                     p = new Point(prefs.Left.Value, prefs.Top.Value);
                 Desktop.Move(this, desktop, Clamp(p));
+                wallpaper.Refresh();
+                nextWallpaperCheck = DateTime.UtcNow.AddSeconds(15);
                 surfaceReady = true;
                 SetBackgroundOpacity(prefs.OpacityPercent);
                 lastTick = DateTime.UtcNow;
@@ -178,6 +182,11 @@ namespace SolvedStreak
             clock.Tick += async (s,e) =>
             {
                 DateTime now = DateTime.UtcNow;
+                if (now >= nextWallpaperCheck)
+                {
+                    nextWallpaperCheck = now.AddSeconds(15);
+                    if (wallpaper.Refresh()) QueueSurfacePaint(this, EventArgs.Empty);
+                }
                 // Refresh at both KST calendar midnight and the traditional 06:00 boundary.
                 // The site itself decides what counts as today.
                 bool boundary = now.AddHours(9).Date != lastTick.AddHours(9).Date ||
@@ -191,7 +200,7 @@ namespace SolvedStreak
 
         bool SetBackgroundOpacity(int percent)
         {
-            if (!PaperSurface.Present(this, percent)) return false;
+            if (!PaperSurface.Present(this, percent, wallpaper)) return false;
             backgroundOpacity = percent;
             return true;
         }
@@ -201,8 +210,13 @@ namespace SolvedStreak
             paintQueued = true;
             BeginInvoke(new Action(() => {
                 paintQueued = false;
-                if (!closing) PaperSurface.Present(this, backgroundOpacity);
+                if (!closing) PaperSurface.Present(this, backgroundOpacity, wallpaper);
             }));
+        }
+        protected override void OnLocationChanged(EventArgs e)
+        {
+            base.OnLocationChanged(e);
+            QueueSurfacePaint(this, e);
         }
         protected override void OnLayout(LayoutEventArgs e)
         {
@@ -411,6 +425,7 @@ namespace SolvedStreak
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             closing = true; clock.Stop();
+            wallpaper.Dispose();
             if (active != null) active.Cancel();
             tray.Visible = false; tray.Dispose();
             base.OnFormClosing(e);
