@@ -1,0 +1,328 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace SolvedStreak
+{
+    public sealed class Preferences
+    {
+        public string Handle { get; set; }
+        public int? Left { get; set; }
+        public int? Top { get; set; }
+        public string StartupExecutable { get; set; }
+        public Preferences() { Handle = "11one"; }
+        public static bool Valid(string s)
+        {
+            return !String.IsNullOrWhiteSpace(s) && s.Length <= 64 &&
+                !s.Any(c => Char.IsControl(c) || Char.IsWhiteSpace(c) || "/\\?#%".Contains(c)) &&
+                s != "." && s != "..";
+        }
+        public static Preferences Load(string path)
+        {
+            try {
+                var value = new JavaScriptSerializer().Deserialize<Preferences>(File.ReadAllText(path));
+                if (value != null && Valid(value.Handle)) return value;
+            } catch (Exception) { }
+            return new Preferences();
+        }
+        public void Save(string path)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string temp = path + ".tmp";
+            File.WriteAllText(temp, new JavaScriptSerializer().Serialize(this));
+            if (File.Exists(path)) File.Replace(temp, path, null);
+            else File.Move(temp, path);
+        }
+    }
+
+    internal enum State { Loading, Done, Pending, Vacation, Error }
+    internal sealed class Indicator : Control
+    {
+        public State State;
+        public Color Accent;
+        public Indicator() { DoubleBuffered = true; }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.ScaleTransform(Width / 48f, Height / 48f);
+            using (var shade = new SolidBrush(Color.FromArgb(38, Accent)))
+            using (var pen = new Pen(Accent, 2.7f))
+            {
+                pen.StartCap = pen.EndCap = LineCap.Round;
+                g.FillEllipse(shade, 1, 1, 46, 46);
+                if (State == State.Done) g.DrawLines(pen, new[] { new Point(13, 24), new Point(21, 32), new Point(35, 17) });
+                else if (State == State.Vacation) { g.DrawLine(pen, 19, 16, 19, 32); g.DrawLine(pen, 29, 16, 29, 32); }
+                else if (State == State.Error) { g.DrawLine(pen, 24, 14, 24, 26); g.DrawLine(pen, 24, 32, 24, 32.5f); }
+                else { g.DrawEllipse(pen, 13, 13, 22, 22); g.DrawLines(pen, new[] { new Point(24, 17), new Point(24, 24), new Point(30, 27) }); }
+            }
+        }
+    }
+
+    internal sealed class Widget : Form
+    {
+        static readonly Color Surface = Color.FromArgb(23, 33, 31), Muted = Color.FromArgb(170, 189, 181);
+        static readonly Color Mint = Color.FromArgb(122, 238, 181);
+        readonly string config;
+        readonly Preferences prefs;
+        readonly ProfileReader reader;
+        readonly Label account, headline, detail, timestamp;
+        readonly Button refresh;
+        readonly Indicator indicator = new Indicator();
+        readonly System.Windows.Forms.Timer clock = new System.Windows.Forms.Timer { Interval = 1000 };
+        readonly NotifyIcon tray;
+        IntPtr desktop;
+        Point dragOffset;
+        bool dragging, closing;
+        CancellationTokenSource active;
+        DateTime next, lastTick;
+
+        public Widget(string folder)
+        {
+            config = Path.Combine(folder, "widget.json");
+            prefs = Preferences.Load(config);
+            reader = new ProfileReader(this, Path.Combine(folder, "WebView2"));
+            Text = "solved.ac 스트릭";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            BackColor = Surface;
+            ForeColor = Color.White;
+            AutoScaleDimensions = new SizeF(96, 96);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(364, 186);
+            var brand = LabelAt("solved.ac", 18, 9, 92, 29, 12, Mint, true);
+            var title = LabelAt("스트릭", 104, 11, 75, 26, 9, Muted, false);
+            var options = ButtonAt("옵션", 289, 9, 58, 29);
+            var optionsMenu = new ContextMenuStrip();
+            optionsMenu.Items.Add("닉네임 선택", null, (s,e) => SelectNickname());
+            optionsMenu.Items.Add("종료", null, (s,e) => Close());
+            options.Click += (s,e) => optionsMenu.Show(options, new Point(0, options.Height));
+            options.Disposed += (s,e) => optionsMenu.Dispose();
+            account = LabelAt("", 83, 51, 257, 23, 10, Muted, false);
+            headline = LabelAt("", 81, 75, 268, 38, 17, Color.White, true);
+            detail = LabelAt("", 19, 117, 326, 27, 10, Muted, false);
+            timestamp = LabelAt("", 18, 151, 236, 28, 9, Muted, false);
+            refresh = ButtonAt("새로고침", 266, 150, 81, 29);
+            refresh.Click += async (s,e) => await Reload();
+            indicator.SetBounds(19, 60, 48, 48);
+            Controls.Add(indicator);
+            foreach (Control item in new Control[] { this, brand, title, account, headline, indicator, detail, timestamp })
+                AllowDrag(item);
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("닉네임 선택", null, (s,e) => SelectNickname());
+            menu.Items.Add("프로필 열기", null, (s,e) => OpenProfile());
+            menu.Items.Add("종료", null, (s,e) => Close());
+            ContextMenuStrip = menu;
+            tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "solved.ac 스트릭", ContextMenuStrip = menu, Visible = true };
+            tray.DoubleClick += (s,e) => SelectNickname();
+            Render(State.Loading, "확인 중", "공개 프로필에서 활동 기록을 읽고 있습니다.");
+            Shown += async (s,e) =>
+            {
+                try
+                {
+                    RegisterStartup(prefs, config, Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+                        Application.ExecutablePath);
+                }
+                catch (Exception)
+                {
+                    tray.ShowBalloonTip(5000, Text, "시작 프로그램 등록을 완료하지 못했습니다. 다음 실행 때 다시 시도합니다.", ToolTipIcon.Warning);
+                }
+                desktop = Desktop.Attach(this);
+                var area = Screen.PrimaryScreen.WorkingArea;
+                var p = new Point(area.Right - Width - 24, area.Top + 24);
+                if (prefs.Left.HasValue && prefs.Top.HasValue)
+                    p = new Point(prefs.Left.Value, prefs.Top.Value);
+                Desktop.Move(this, desktop, Clamp(p));
+                lastTick = DateTime.UtcNow;
+                clock.Start();
+                await Reload();
+            };
+            clock.Tick += async (s,e) =>
+            {
+                DateTime now = DateTime.UtcNow;
+                // Refresh at both KST calendar midnight and the traditional 06:00 boundary.
+                // The site itself decides what counts as today.
+                bool boundary = now.AddHours(9).Date != lastTick.AddHours(9).Date ||
+                    now.AddHours(3).Date != lastTick.AddHours(3).Date;
+                lastTick = now;
+                if (boundary || (active == null && now >= next)) await Reload();
+            };
+        }
+
+        Label LabelAt(string value,int x,int y,int width,int height,float size,Color color,bool bold)
+        {
+            var label = new Label { Text = value, ForeColor = color, TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true, Font = new Font("Malgun Gothic", size, bold ? FontStyle.Bold : FontStyle.Regular) };
+            label.SetBounds(x,y,width,height);
+            Controls.Add(label);
+            return label;
+        }
+        Button ButtonAt(string value,int x,int y,int width,int height)
+        {
+            var b = new Button { Text = value, FlatStyle = FlatStyle.Flat, ForeColor = Color.White,
+                BackColor = Color.FromArgb(40, 56, 49), Font = new Font("Malgun Gothic", 9), Cursor = Cursors.Hand };
+            b.FlatAppearance.BorderSize = 0;
+            b.SetBounds(x,y,width,height);
+            Controls.Add(b);
+            return b;
+        }
+        Point Clamp(Point p)
+        {
+            Rectangle r = Screen.FromPoint(p).WorkingArea;
+            return new Point(Math.Max(r.Left, Math.Min(p.X, r.Right - Width)), Math.Max(r.Top, Math.Min(p.Y, r.Bottom - Height)));
+        }
+        void AllowDrag(Control control)
+        {
+            control.MouseDown += (s,e) => {
+                if (e.Button != MouseButtons.Left) return;
+                dragging = true;
+                dragOffset = PointToClient(Cursor.Position);
+                control.Capture = true;
+            };
+            control.MouseMove += (s,e) => {
+                if (!dragging || !control.Capture) return;
+                Desktop.Move(this, desktop, Clamp(new Point(Cursor.Position.X - dragOffset.X, Cursor.Position.Y - dragOffset.Y)));
+            };
+            control.MouseUp += (s,e) => {
+                if (!dragging) return;
+                dragging = false;
+                control.Capture = false;
+                Point p = PointToScreen(Point.Empty);
+                prefs.Left = p.X; prefs.Top = p.Y;
+                Save();
+            };
+        }
+        void Save()
+        {
+            try { prefs.Save(config); }
+            catch (Exception) { timestamp.Text = "설정을 저장할 수 없습니다."; }
+        }
+        void OpenProfile()
+        {
+            try { Process.Start(new ProcessStartInfo(ProfileReader.Profile(prefs.Handle)) { UseShellExecute = true }); }
+            catch (Exception) { timestamp.Text = "기본 브라우저를 확인하세요."; }
+        }
+        static void RegisterStartup(Preferences settings, string configPath, string startupFolder, string executable)
+        {
+            if (String.Equals(settings.StartupExecutable, executable, StringComparison.OrdinalIgnoreCase)) return;
+            Directory.CreateDirectory(startupFolder);
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+            dynamic shortcut = shell.CreateShortcut(Path.Combine(startupFolder, "SolvedStreak.lnk"));
+            shortcut.TargetPath = executable;
+            shortcut.WorkingDirectory = Path.GetDirectoryName(executable);
+            shortcut.Save();
+            settings.StartupExecutable = executable;
+            settings.Save(configPath);
+        }
+        void SelectNickname()
+        {
+            using (var f = new Form { Text = "닉네임 선택", ClientSize = new Size(312, 150),
+                StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false, MinimizeBox = false, TopMost = true, Font = new Font("Malgun Gothic", 10),
+                AutoScaleMode = AutoScaleMode.Dpi })
+            {
+                var label = new Label { Text = "solved.ac 닉네임", AutoSize = true, Location = new Point(17,15) };
+                var input = new TextBox { Text = prefs.Handle, MaxLength = 64, Location = new Point(20, 45), Width = 270 };
+                var save = new Button { Text = "저장", Location = new Point(210, 99), Size = new Size(80,31) };
+                var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, Location = new Point(122,99), Size = new Size(80,31) };
+                f.Controls.AddRange(new Control[] { label, input, cancel, save });
+                f.AcceptButton = save; f.CancelButton = cancel;
+                save.Click += (s,e) => {
+                    if (Preferences.Valid(input.Text.Trim())) f.DialogResult = DialogResult.OK;
+                    else { label.Text = "올바른 닉네임을 입력하세요."; input.Focus(); }
+                };
+                f.Shown += (s,e) => { input.Focus(); input.SelectAll(); };
+                if (f.ShowDialog() == DialogResult.OK)
+                {
+                    prefs.Handle = input.Text.Trim();
+                    Save();
+                    RequestRefresh();
+                }
+            }
+        }
+        async void RequestRefresh() { await Reload(); }
+        void Render(State state, string text, string sub)
+        {
+            var accent = state == State.Done ? Mint : state == State.Pending ? Color.FromArgb(252,200,114) :
+                state == State.Vacation ? Color.LightSkyBlue : state == State.Error ? Color.LightSalmon : Muted;
+            account.Text = "@" + prefs.Handle;
+            headline.Text = text; headline.ForeColor = accent;
+            detail.Text = sub;
+            indicator.State = state; indicator.Accent = accent; indicator.Invalidate();
+        }
+        async Task Reload()
+        {
+            if (closing) return;
+            var previous = active;
+            var request = new CancellationTokenSource();
+            active = request;
+            if (previous != null) previous.Cancel();
+            request.CancelAfter(TimeSpan.FromSeconds(40));
+            refresh.Enabled = false;
+            timestamp.Text = "조회 중…";
+            Render(State.Loading, "확인 중", "공개 프로필에서 활동 기록을 읽고 있습니다.");
+            try
+            {
+                var a = await reader.Fetch(prefs.Handle, request.Token);
+                if (active != request || closing) return;
+                if (a.countedToday.Value)
+                    Render(State.Done, "오늘 스트릭 완료", "현재 " + a.currentStreak + "일 연속 문제해결");
+                else if (a.vacation != null)
+                    Render(State.Vacation, "스트릭 휴가 중", "오늘 풀이 기록 없음 · 현재 " + a.currentStreak + "일 연속");
+                else
+                    Render(State.Pending, "오늘 아직 미완료", "현재 " + a.currentStreak + "일 연속 · 오늘 반영된 풀이 없음");
+            }
+            catch (Exception ex)
+            {
+                if (active != request || closing) return;
+                string message = ex is InvalidDataException || ex is IOException ? ex.Message :
+                    ex is OperationCanceledException ? "응답 시간이 초과되었습니다. 다시 조회하세요." :
+                    ex is Microsoft.Web.WebView2.Core.WebView2RuntimeNotFoundException ? "Microsoft Edge WebView2 런타임을 설치하세요." :
+                    "프로필을 불러올 수 없습니다. 다시 조회하세요.";
+                Render(State.Error, "확인할 수 없음", message);
+            }
+            finally
+            {
+                if (active == request && !closing)
+                {
+                    active = null;
+                    bool failed = indicator.State == State.Error;
+                    next = DateTime.UtcNow.AddMinutes(failed ? 2 : 10);
+                    timestamp.Text = DateTime.UtcNow.AddHours(9).ToString("HH:mm", CultureInfo.InvariantCulture) +
+                        (failed ? " 조회 실패 · 2분 후 재시도" : " 확인 · KST");
+                    refresh.Enabled = true;
+                }
+                request.Dispose();
+            }
+        }
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            closing = true; clock.Stop();
+            if (active != null) active.Cancel();
+            tray.Visible = false; tray.Dispose();
+            base.OnFormClosing(e);
+        }
+        [STAThread]
+        static void Main()
+        {
+            bool first;
+            using (var single = new Mutex(true, "Local\\SolvedAcStreakDesktop_1", out first))
+            {
+                if (!first) { MessageBox.Show("이미 실행 중입니다. 작업 표시줄 알림 영역에서 옵션을 열 수 있습니다.", "solved.ac 스트릭"); return; }
+                Desktop.SetProcessDPIAware();
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new Widget(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SolvedAcStreakDesktop")));
+            }
+        }
+    }
+}
