@@ -60,10 +60,13 @@ namespace SolvedStreak
         public Indicator() { DoubleBuffered = true; }
         protected override void OnPaint(PaintEventArgs e)
         {
-            var g = e.Graphics;
+            Draw(e.Graphics);
+        }
+        internal void Draw(Graphics g)
+        {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.ScaleTransform(Width / 48f, Height / 48f);
-            using (var shade = new SolidBrush(Color.FromArgb(38, Accent)))
+            using (var shade = new SolidBrush(Color.FromArgb(242, 236, 220)))
             using (var pen = new Pen(Accent, 2.7f))
             {
                 pen.StartCap = pen.EndCap = LineCap.Round;
@@ -78,8 +81,8 @@ namespace SolvedStreak
 
     internal sealed class Widget : Form
     {
-        static readonly Color Surface = Color.FromArgb(23, 33, 31), Muted = Color.FromArgb(170, 189, 181);
-        static readonly Color Mint = Color.FromArgb(122, 238, 181);
+        static readonly Color Surface = Color.FromArgb(235, 230, 218), Muted = Color.FromArgb(60, 58, 52);
+        static readonly Color Mint = Color.FromArgb(24, 100, 72);
         readonly string config;
         readonly Preferences prefs;
         readonly ProfileReader reader;
@@ -94,11 +97,19 @@ namespace SolvedStreak
         CancellationTokenSource active;
         DateTime next, lastTick;
         DateTime? lastReminderCheck;
+        int backgroundOpacity;
+        bool surfaceReady, paintQueued;
+
+        protected override CreateParams CreateParams
+        {
+            get { var cp = base.CreateParams; cp.ExStyle |= 0x80000; return cp; } // WS_EX_LAYERED
+        }
 
         public Widget(string folder)
         {
             config = Path.Combine(folder, "widget.json");
             prefs = Preferences.Load(config);
+            backgroundOpacity = prefs.OpacityPercent;
             reader = new ProfileReader(this, Path.Combine(folder, "WebView2"));
             Text = "solved.ac 스트릭";
             FormBorderStyle = FormBorderStyle.None;
@@ -115,7 +126,7 @@ namespace SolvedStreak
             var optionsMenu = new ContextMenuStrip();
             optionsMenu.Items.Add("닉네임 선택", null, (s,e) => SelectNickname());
             optionsMenu.Items.Add("알림 설정", null, (s,e) => EditReminders());
-            optionsMenu.Items.Add("불투명도 조절", null, (s,e) => EditOpacity());
+            optionsMenu.Items.Add("배경 불투명도", null, (s,e) => EditOpacity());
             optionsMenu.Items.Add("종료", null, (s,e) => Close());
             options.Click += (s,e) => optionsMenu.Show(options, new Point(0, options.Height));
             options.Disposed += (s,e) => optionsMenu.Dispose();
@@ -132,7 +143,7 @@ namespace SolvedStreak
             var menu = new ContextMenuStrip();
             menu.Items.Add("닉네임 선택", null, (s,e) => SelectNickname());
             menu.Items.Add("알림 설정", null, (s,e) => EditReminders());
-            menu.Items.Add("불투명도 조절", null, (s,e) => EditOpacity());
+            menu.Items.Add("배경 불투명도", null, (s,e) => EditOpacity());
             menu.Items.Add("프로필 열기", null, (s,e) => OpenProfile());
             menu.Items.Add("종료", null, (s,e) => Close());
             ContextMenuStrip = menu;
@@ -151,12 +162,13 @@ namespace SolvedStreak
                     tray.ShowBalloonTip(5000, Text, "시작 프로그램 등록을 완료하지 못했습니다. 다음 실행 때 다시 시도합니다.", ToolTipIcon.Warning);
                 }
                 desktop = Desktop.Attach(this);
-                Desktop.SetOpacity(this, prefs.OpacityPercent);
                 var area = Screen.PrimaryScreen.WorkingArea;
                 var p = new Point(area.Right - Width - 24, area.Top + 24);
                 if (prefs.Left.HasValue && prefs.Top.HasValue)
                     p = new Point(prefs.Left.Value, prefs.Top.Value);
                 Desktop.Move(this, desktop, Clamp(p));
+                surfaceReady = true;
+                SetBackgroundOpacity(prefs.OpacityPercent);
                 lastTick = DateTime.UtcNow;
                 clock.Start();
                 await Reload();
@@ -175,20 +187,51 @@ namespace SolvedStreak
             };
         }
 
+        bool SetBackgroundOpacity(int percent)
+        {
+            if (!PaperSurface.Present(this, percent)) return false;
+            backgroundOpacity = percent;
+            return true;
+        }
+        void QueueSurfacePaint(object sender, EventArgs e)
+        {
+            if (!surfaceReady || closing || paintQueued || !IsHandleCreated) return;
+            paintQueued = true;
+            BeginInvoke(new Action(() => {
+                paintQueued = false;
+                if (!closing) PaperSurface.Present(this, backgroundOpacity);
+            }));
+        }
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            QueueSurfacePaint(this, e);
+        }
         Label LabelAt(string value,int x,int y,int width,int height,float size,Color color,bool bold)
         {
             var label = new Label { Text = value, ForeColor = color, TextAlign = ContentAlignment.MiddleLeft,
                 AutoEllipsis = true, Font = new Font("Malgun Gothic", size, bold ? FontStyle.Bold : FontStyle.Regular) };
             label.SetBounds(x,y,width,height);
+            label.TextChanged += QueueSurfacePaint;
+            label.ForeColorChanged += QueueSurfacePaint;
             Controls.Add(label);
             return label;
         }
         Button ButtonAt(string value,int x,int y,int width,int height)
         {
             var b = new Button { Text = value, FlatStyle = FlatStyle.Flat, ForeColor = Color.White,
-                BackColor = Color.FromArgb(40, 56, 49), Font = new Font("Malgun Gothic", 9), Cursor = Cursors.Hand };
+                BackColor = Color.FromArgb(65, 65, 57), Font = new Font("Malgun Gothic", 9), Cursor = Cursors.Hand };
             b.FlatAppearance.BorderSize = 0;
             b.SetBounds(x,y,width,height);
+            b.EnabledChanged += QueueSurfacePaint;
+            b.MouseEnter += QueueSurfacePaint;
+            b.MouseLeave += QueueSurfacePaint;
+            b.MouseDown += QueueSurfacePaint;
+            b.MouseUp += QueueSurfacePaint;
+            b.GotFocus += QueueSurfacePaint;
+            b.LostFocus += QueueSurfacePaint;
+            b.KeyDown += QueueSurfacePaint;
+            b.KeyUp += QueueSurfacePaint;
             Controls.Add(b);
             return b;
         }
@@ -275,19 +318,19 @@ namespace SolvedStreak
         }
         void EditOpacity()
         {
-            using (var dialog = new Form { Text = "불투명도 조절", ClientSize = new Size(312, 145),
+            using (var dialog = new Form { Text = "배경 불투명도", ClientSize = new Size(312, 145),
                 StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog,
                 MaximizeBox = false, MinimizeBox = false, TopMost = true, Font = new Font("Malgun Gothic", 10),
                 AutoScaleMode = AutoScaleMode.Dpi })
             {
-                var value = new Label { Text = "위젯 불투명도 " + prefs.OpacityPercent + "%", AutoSize = true, Location = new Point(18, 15) };
+                var value = new Label { Text = "배경 불투명도 " + prefs.OpacityPercent + "%", AutoSize = true, Location = new Point(18, 15) };
                 var slider = new TrackBar { Minimum = Preferences.MinimumOpacity, Maximum = 100, Value = prefs.OpacityPercent,
-                    TickFrequency = 10, Location = new Point(15, 42), Width = 280, AccessibleName = "위젯 불투명도" };
+                    TickFrequency = 10, Location = new Point(15, 42), Width = 280, AccessibleName = "배경 불투명도" };
                 var save = new Button { Text = "저장", Location = new Point(213, 98), Size = new Size(80, 31), DialogResult = DialogResult.OK };
                 var cancel = new Button { Text = "취소", Location = new Point(124, 98), Size = new Size(80, 31), DialogResult = DialogResult.Cancel };
                 slider.ValueChanged += (s,e) => {
-                    save.Enabled = Desktop.SetOpacity(this, slider.Value);
-                    value.Text = save.Enabled ? "위젯 불투명도 " + slider.Value + "%" : "불투명도를 적용할 수 없습니다.";
+                    save.Enabled = SetBackgroundOpacity(slider.Value);
+                    value.Text = save.Enabled ? "배경 불투명도 " + slider.Value + "%" : "불투명도를 적용할 수 없습니다.";
                 };
                 dialog.Controls.AddRange(new Control[] { value, slider, save, cancel });
                 dialog.AcceptButton = save;
@@ -297,17 +340,18 @@ namespace SolvedStreak
                     prefs.OpacityPercent = slider.Value;
                     Save();
                 }
-                else Desktop.SetOpacity(this, prefs.OpacityPercent);
+                else SetBackgroundOpacity(prefs.OpacityPercent);
             }
         }
         void Render(State state, string text, string sub)
         {
-            var accent = state == State.Done ? Mint : state == State.Pending ? Color.FromArgb(252,200,114) :
-                state == State.Vacation ? Color.LightSkyBlue : state == State.Error ? Color.LightSalmon : Muted;
+            var accent = state == State.Done ? Mint : state == State.Pending ? Color.FromArgb(135, 78, 18) :
+                state == State.Vacation ? Color.FromArgb(43, 93, 124) : state == State.Error ? Color.FromArgb(149, 62, 43) : Muted;
             account.Text = "@" + prefs.Handle;
             headline.Text = text; headline.ForeColor = accent;
             detail.Text = sub;
             indicator.State = state; indicator.Accent = accent; indicator.Invalidate();
+            QueueSurfacePaint(this, EventArgs.Empty);
         }
         async Task Reload()
         {
